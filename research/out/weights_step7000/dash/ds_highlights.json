@@ -1,0 +1,1 @@
+{"title": "Figures quoted in the findings", "description": "Single figures computed from the checkpoint and quoted in the text, each with a label.", "source": {"kind": "file", "url": "/_blob/971eb0479407d0c6cf801d61fe4e295d", "name": "highlights.json", "format": "json"}, "updated": {"at": "2026-12-19T19:55:02Z", "by": "Claude (weights_report.py)"}, "fixed": true}

@@ -1,0 +1,1 @@
+{"title": "Learned scalars per block", "description": "U-Net skip weights, value-residual lambdas and mean RMSNorm gains for each of the 36 blocks.", "source": {"kind": "file", "url": "/_blob/b95a5c872c2eaaaebd19de3bf0ffbbbd", "name": "layer_scalars.json", "format": "json"}, "updated": {"at": "2026-12-19T19:55:02Z", "by": "Claude (weights_report.py)"}, "fixed": true}

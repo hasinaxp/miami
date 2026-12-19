@@ -1,0 +1,1 @@
+{"title": "Weight value histograms", "description": "Share of weights per value bin for each matrix type in blocks 0, 9, 17, 18, 27 and 35.", "source": {"kind": "file", "url": "/_blob/7af4074f451f9f707ee9d0a719e91f35", "name": "weight_hist.json", "format": "json"}, "updated": {"at": "2026-12-19T19:55:02Z", "by": "Claude (weights_report.py)"}, "fixed": true}

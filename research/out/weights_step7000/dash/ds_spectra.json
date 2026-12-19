@@ -1,0 +1,1 @@
+{"title": "Singular value spectra", "description": "Normalized singular values of each matrix type in blocks 0, 9, 17, 18, 27 and 35, at 64 rank points.", "source": {"kind": "file", "url": "/_blob/5e8217979cb32067923e2d746fe3ae59", "name": "spectra.json", "format": "json"}, "updated": {"at": "2026-12-19T19:55:02Z", "by": "Claude (weights_report.py)"}, "fixed": true}

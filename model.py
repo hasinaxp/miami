@@ -15,12 +15,11 @@ class Config:
     context: int = 1024
 
     # trunk
-    dim: int = 384
-    n_heads: int = 8
-    n_kv_heads: int = 2
+    dim: int = 768
+    n_heads: int = 12
+    n_kv_heads: int = 4
     mlp_hidden: int = 704
-    n_layers: int = 26          # distinct blocks (was 4 prelude + 4 shared x 4 loops + 4 coda = 24 deep)
-
+    n_layers: int = 36          
     rope_base: float = 10000.0
     norm_eps: float = 1e-6
 
@@ -117,7 +116,6 @@ def doc_causal_mask(idx, eos_id):
 class Model(nn.Module):
     """embed -> n_layers transformer blocks (each its own weights) -> norm -> head
 
-    extras that add no matrices, only a few scalars:
       U-Net skips      the first half's outputs are added (scaled by skip_weights) into the
                        mirrored layers of the second half
       value residual   every layer after the first mixes in layer 0's attention values (v_lambdas)
@@ -154,13 +152,15 @@ class Model(nn.Module):
             else:
                 nn.init.normal_(p, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, hidden_layer=None):
+        """-> (logits, loss); with hidden_layer=i also the output of block i (for training-only side losses,
+        see bottleneck.py). Adds no weights: the architecture and state_dict are the same either way."""
         B, T = idx.shape
         assert T <= self.cfg.context
         cos, sin = self.rope_cos[:T], self.rope_sin[:T]
         mask = doc_causal_mask(idx, self.cfg.eos_id) if self.cfg.eos_id is not None else None
         h = self.tok_emb(idx)
-        skips, v1 = [], None
+        skips, v1, hidden = [], None, None
         for i, blk in enumerate(self.blocks):
             if i >= self.n_enc and skips:
                 h = h + self.skip_weights[i - self.n_enc].to(h.dtype) * skips.pop()
@@ -169,6 +169,8 @@ class Model(nn.Module):
                 v1 = v
             if i < self.n_enc:
                 skips.append(h)
+            if i == hidden_layer:
+                hidden = h
         logits = self.head(self.norm_out(h))
         if self.cfg.logit_softcap:
             c = self.cfg.logit_softcap
@@ -176,6 +178,8 @@ class Model(nn.Module):
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-1)
+        if hidden_layer is not None:
+            return logits, loss, hidden
         return logits, loss
 
     @torch.no_grad()

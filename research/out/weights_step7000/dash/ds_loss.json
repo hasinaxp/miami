@@ -1,0 +1,1 @@
+{"title": "Training and validation loss", "description": "Training loss averaged over 25-step windows and validation loss every 500 steps, from the checkpoint's history.", "source": {"kind": "file", "url": "/_blob/6157e38d4539aa4efe9d1c3848b312e2", "name": "loss.json", "format": "json"}, "updated": {"at": "2026-12-19T19:55:02Z", "by": "Claude (weights_report.py)"}, "fixed": true}
