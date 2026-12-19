@@ -24,6 +24,12 @@ class Config:
     rope_base: float = 10000.0
     norm_eps: float = 1e-6
 
+    eos_id: int = None          # document separator; if set, attention never crosses documents
+    logit_softcap: float = 30.0 # logits -> c * tanh(logits / c); 0 disables
+    unet_skips: bool = True     # first half's outputs feed the mirrored second-half layers
+    value_residual: bool = True # layers 1.. mix in layer 0's attention values
+    zero_init: bool = True      # out/down projections start at 0 (else small normal init)
+
 
 # ----------------------------------------------------------------------------- rope
 def rope_cache(seq_len, head_dim, device, base):
@@ -46,31 +52,38 @@ class GQAttention(nn.Module):
         self.n_kv = cfg.n_kv_heads
         self.head_dim = cfg.dim // cfg.n_heads
         self.q = nn.Linear(cfg.dim, cfg.n_heads * self.head_dim, bias=False)
-        self.kv = nn.Linear(cfg.dim, 2 * cfg.n_kv_heads * self.head_dim, bias=False)
+        self.kv = nn.Linear(cfg.dim, 2 * cfg.n_kv_heads * self.head_dim, bias=False)   # fused [k; v]
         self.out = nn.Linear(cfg.n_heads * self.head_dim, cfg.dim, bias=False)
         self.q_norm = nn.RMSNorm(self.head_dim, eps=cfg.norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=cfg.norm_eps)
 
-    def forward(self, x, cos, sin):
+    def forward(self, x, cos, sin, mask, v1=None, v_lambda=None):
+        """mask: (B, 1, T, T) bool (True = may attend) or None for plain causal.
+        v1, v_lambda: value residual, v <- v + v_lambda * (v1 - v), v1 = the first layer's values.
+        Returns (output, v) so the first layer can hand its values on."""
         B, T, _ = x.shape
         q = self.q(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k, v = self.kv(x).view(B, T, 2, self.n_kv, self.head_dim).permute(2, 0, 3, 1, 4)
+        if v1 is not None:
+            v = v + v_lambda.to(v.dtype) * (v1 - v)
+        v_out = v
         q, k = self.q_norm(q), self.k_norm(k)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        causal = mask is None
         if _SDPA_GQA:
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=True)
         else:
             rep = self.n_heads // self.n_kv
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        return self.out(y.transpose(1, 2).reshape(B, T, -1))
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
+        return self.out(y.transpose(1, 2).reshape(B, T, -1)), v_out
 
 
 class SwiGLU(nn.Module):
     def __init__(self, dim, hidden):
         super().__init__()
-        self.gate_up = nn.Linear(dim, 2 * hidden, bias=False)
+        self.gate_up = nn.Linear(dim, 2 * hidden, bias=False)   # fused [gate; up]
         self.down = nn.Linear(hidden, dim, bias=False)
 
     def forward(self, x):
@@ -86,19 +99,40 @@ class Block(nn.Module):
         self.norm2 = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.mlp = SwiGLU(cfg.dim, cfg.mlp_hidden)
 
-    def forward(self, x, cos, sin):
-        x = x + self.attn(self.norm1(x), cos, sin)
-        return x + self.mlp(self.norm2(x))
+    def forward(self, x, cos, sin, mask, v1=None, v_lambda=None):
+        a, v = self.attn(self.norm1(x), cos, sin, mask, v1, v_lambda)
+        x = x + a
+        return x + self.mlp(self.norm2(x)), v
+
+
+def doc_causal_mask(idx, eos_id):
+    """(B, 1, T, T) bool: causal, and only within a document. An EOS token starts a new document
+    (it sees only itself), so the token before it, which predicts it, still sees its own document."""
+    doc = torch.cumsum(idx == eos_id, dim=1)                                     # (B, T)
+    T = idx.size(1)
+    causal = torch.ones(T, T, dtype=torch.bool, device=idx.device).tril()
+    return (causal & (doc[:, :, None] == doc[:, None, :])).unsqueeze(1)
 
 
 class Model(nn.Module):
-    """embed -> n_layers transformer blocks (each its own weights) -> norm -> head"""
+    """embed -> n_layers transformer blocks (each its own weights) -> norm -> head
+
+    extras that add no matrices, only a few scalars:
+      U-Net skips      the first half's outputs are added (scaled by skip_weights) into the
+                       mirrored layers of the second half
+      value residual   every layer after the first mixes in layer 0's attention values (v_lambdas)
+      document mask    with cfg.eos_id set, attention stays inside each document
+      logit softcap    logits = c * tanh(logits / c)
+    """
 
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
+        self.n_enc = cfg.n_layers // 2 if cfg.unet_skips else 0
+        self.skip_weights = nn.Parameter(torch.ones(cfg.n_layers - self.n_enc)) if cfg.unet_skips else None
+        self.v_lambdas = nn.Parameter(torch.full((cfg.n_layers - 1,), 0.5)) if cfg.value_residual else None
         self.norm_out = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
         self.head_dim = cfg.dim // cfg.n_heads
@@ -110,12 +144,13 @@ class Model(nn.Module):
         self._init_weights()
 
     def _init_weights(self):
+        """residual-branch outputs start at zero, so every block starts as the identity"""
         resid_std = 0.02 / math.sqrt(2 * self.cfg.n_layers)
         for name, p in self.named_parameters():
             if p.dim() < 2:
                 continue
             if name.endswith("out.weight") or name.endswith("down.weight"):
-                nn.init.normal_(p, std=resid_std)
+                nn.init.zeros_(p) if self.cfg.zero_init else nn.init.normal_(p, std=resid_std)
             else:
                 nn.init.normal_(p, std=0.02)
 
@@ -123,10 +158,21 @@ class Model(nn.Module):
         B, T = idx.shape
         assert T <= self.cfg.context
         cos, sin = self.rope_cos[:T], self.rope_sin[:T]
+        mask = doc_causal_mask(idx, self.cfg.eos_id) if self.cfg.eos_id is not None else None
         h = self.tok_emb(idx)
-        for blk in self.blocks:
-            h = blk(h, cos, sin)
+        skips, v1 = [], None
+        for i, blk in enumerate(self.blocks):
+            if i >= self.n_enc and skips:
+                h = h + self.skip_weights[i - self.n_enc].to(h.dtype) * skips.pop()
+            h, v = blk(h, cos, sin, mask, v1, self.v_lambdas[i - 1] if v1 is not None else None)
+            if i == 0 and self.cfg.value_residual:
+                v1 = v
+            if i < self.n_enc:
+                skips.append(h)
         logits = self.head(self.norm_out(h))
+        if self.cfg.logit_softcap:
+            c = self.cfg.logit_softcap
+            logits = c * torch.tanh(logits.float() / c)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-1)
@@ -150,7 +196,9 @@ class Model(nn.Module):
     def param_report(self):
         n = lambda m: sum(p.numel() for p in m.parameters())
         return {"embed": n(self.tok_emb), "blocks": n(self.blocks), "per_block": n(self.blocks[0]),
-                "head": n(self.head) + n(self.norm_out), "total": n(self)}
+                "head": n(self.head) + n(self.norm_out),
+                "scalars": sum(p.numel() for p in (self.skip_weights, self.v_lambdas) if p is not None),
+                "total": n(self)}
 
     def describe(self):
         c, r = self.cfg, self.param_report()
@@ -162,11 +210,16 @@ class Model(nn.Module):
             f"  vocab {c.vocab_size:,} | context {c.context} | embedding dim {c.dim}",
             f"  layers {c.n_layers} | heads {c.n_heads} (kv {c.n_kv_heads}, head dim {self.head_dim}) | "
             f"mlp hidden {c.mlp_hidden} (SwiGLU) | rope base {c.rope_base:g}",
+            f"  U-Net skips {f'{self.n_enc}->{c.n_layers - self.n_enc}' if c.unet_skips else 'off'} | "
+            f"value residual {'on' if c.value_residual else 'off'} | zero init {'on' if c.zero_init else 'off'} | "
+            f"doc mask {'on (eos ' + str(c.eos_id) + ')' if c.eos_id is not None else 'off'} | "
+            f"logit softcap {c.logit_softcap:g}",
             "params",
             f"  embedding   {M(r['embed'])}  ({c.vocab_size} x {c.dim})",
             f"  blocks      {M(r['blocks'])}  ({c.n_layers} x {M(r['per_block']).strip()}: "
             f"attn {M(attn).strip()} + mlp {M(mlp).strip()})",
             f"  head        {M(r['head'])}  ({c.dim} x {c.vocab_size}, untied)",
+            f"  scalars     {r['scalars']:>7,}  (U-Net skip weights + value-residual lambdas)",
             f"  total       {M(r['total'])}  (non-embedding {M(r['total'] - r['embed'] - r['head']).strip()})",
         ])
 
@@ -194,3 +247,22 @@ if __name__ == "__main__":
 
     out = m.generate(idx[:, :8], max_new_tokens=8, top_k=50)
     print("generate", tuple(out.shape))
+
+    # doc mask: with an EOS at 100, changing a token before it must not touch logits from 100 on
+    md = Model(Config(eos_id=1)).eval()
+    md.load_state_dict(m.state_dict())
+    for p in md.parameters():          # zero-init blocks would make this test trivially pass
+        if p.dim() >= 2:
+            torch.nn.init.normal_(p, std=0.02)
+    idx3 = idx.clone()
+    idx3[idx3 == 1] = 2
+    idx3[:, 100] = 1
+    idx4 = idx3.clone()
+    idx4[:, 50] = (idx4[:, 50] + 1) % cfg.vocab_size
+    idx4[idx4 == 1] = 2
+    idx4[:, 100] = 1
+    with torch.no_grad():
+        a, _ = md(idx3)
+        b, _ = md(idx4)
+    d = (a - b).abs().amax(dim=(0, 2))
+    print("doc mask ok:", bool(d[:50].max() < 1e-6 and d[50:100].min() > 1e-6 and d[100:].max() < 1e-6))
