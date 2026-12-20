@@ -19,7 +19,7 @@ class Config:
     n_heads: int = 12
     n_kv_heads: int = 4
     mlp_hidden: int = 704
-    n_layers: int = 36          
+    n_layers: int = 30          
     rope_base: float = 10000.0
     norm_eps: float = 1e-6
 

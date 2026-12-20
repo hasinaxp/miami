@@ -1,5 +1,7 @@
 __pycache__/
 datasets/
 checkpoints/
-checkpoints_cooldown/
-checkpoints_chat/
+checkpoints_*/
+# lab: keep results.jsonl and the group tables (*.md); per-run folders and console logs are noise
+lab/runs/*/
+lab/runs/*.log

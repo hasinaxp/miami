@@ -63,6 +63,13 @@ _CODE_FIX = {"python": {"true": "True", "false": "False", "none": "None"},
 _FENCE = re.compile(r"```(\w*)\n(.*?)(```|$)", re.S)
 
 
+def truecase_prose(text):
+    """sentence case outside code: fenced blocks and `inline code` stay as the model wrote them."""
+    from tokenizer import truecase
+    parts = re.split(r"(```.*?(?:```|$)|`[^`\n]*`)", text, flags=re.S)
+    return "".join(p if p.startswith("`") else truecase(p) for p in parts)
+
+
 def fix_code_case(text):
     def sub(m):
         lang, body = m.group(1).lower(), m.group(2)
@@ -277,7 +284,7 @@ def generate(model, tok, prompt, max_new=300, temperature=0.7, top_k=50, rep_pen
         out.append(nxt)
         idx = torch.cat([idx, torch.tensor([[nxt]], device=dev)], 1)
     model.train(was_training)
-    return fix_code_case(tok.decode(out, truecase_text=True).strip())
+    return fix_code_case(truecase_prose(tok.decode(out).strip()))
 
 
 # ============================================================================================== train
